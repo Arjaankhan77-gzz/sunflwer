@@ -202,10 +202,10 @@
 </div>
 
 <!-- MediaPipe FaceMesh (multi-face) + Hands (multi-hand) + drawing/camera utilities -->
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/face_mesh.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466862/drawing_utils.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466124/camera_utils.js"></script>
 
 <script>
 /* =========================================================
@@ -295,10 +295,10 @@ const MOOD_COLORS = {
   Neutral: '#00FF66'     // green (default)
 };
 
-// Rolling-average smoothing per face slot (0 or 1) so the reading doesn't
+// Rolling-average smoothing per face so the reading doesn't
 // flicker frame-to-frame - makes detection feel much more stable/accurate.
 const EXPRESSION_HISTORY_SIZE = 6;
-const expressionHistory = [[], []];
+const expressionHistory = {}; // one smoothing history per face
 
 function getExpression(landmarks, faceIdx) {
   const leftCorner = landmarks[61];
@@ -325,7 +325,8 @@ function getExpression(landmarks, faceIdx) {
   const browRatio = browGap / interocular;
 
   // Push this frame's raw metrics into the rolling history for this face slot
-  const idx = faceIdx === 0 || faceIdx === 1 ? faceIdx : 0;
+  const idx = faceIdx || 0;
+  if (!expressionHistory[idx]) expressionHistory[idx] = [];
   const history = expressionHistory[idx];
   history.push({ widthRatio, cornerLift, mouthOpenRatio, browRatio });
   if (history.length > EXPRESSION_HISTORY_SIZE) history.shift();
@@ -359,18 +360,20 @@ function getExpression(landmarks, faceIdx) {
 // ---- MediaPipe model setup ------------------------------------------------
 // FaceMesh handles MULTIPLE faces (multiple people); Hands handles MULTIPLE
 // hands. Both run on every frame and we combine their latest results to draw.
+// How many people to track at once (more people = more work for the phone/computer)
+const MAX_FACES = 4;
 const faceMesh = new FaceMesh({
-  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh/${file}`
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/${file}`
 });
 faceMesh.setOptions({
-  maxNumFaces: 2,
+  maxNumFaces: MAX_FACES,
   refineLandmarks: false,   // keep it light for better FPS
   minDetectionConfidence: 0.5,
   minTrackingConfidence: 0.5
 });
 
 const hands = new Hands({
-  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
 });
 hands.setOptions({
   maxNumHands: 2,
@@ -381,15 +384,30 @@ hands.setOptions({
 
 let latestFaceResults = null;
 let latestHandResults = null;
-let previousHandAngle = null; // tracks rotation for steering-wheel style zoom control
 let prevThumbsUp = false;
 let prevOpenPalm = false;
 let countdownActive = false;
 let countdownValue = 0;
 let countdownIntervalId = null;
 
-// If zoom direction feels backwards on your setup, flip this to true.
-const INVERT_ROTATION_DIRECTION = false;
+// ---- Pinch zoom settings (tweak these if it feels too sensitive) ----
+// Pinch thumb + index finger together = zoom in. Spread them apart = zoom out.
+const PINCH_CLOSED_RATIO = 0.25;  // below this = fingers pinched together
+const PINCH_OPEN_RATIO = 0.9;     // above this = fingers spread apart
+const PINCH_ZOOM_SPEED = 0.015;   // zoom change per frame while pinched or spread
+// Set to true to reverse it (pinch = zoom out, spread = zoom in)
+const INVERT_PINCH_ZOOM = false;
+
+// Thumb-to-index distance divided by hand size, so it works at any distance from the camera
+function getPinchRatio(lm) {
+  const tx = lm[4].x * canvasEl.width, ty = lm[4].y * canvasEl.height;
+  const ix = lm[8].x * canvasEl.width, iy = lm[8].y * canvasEl.height;
+  const handSize = Math.hypot(
+    (lm[9].x - lm[0].x) * canvasEl.width,
+    (lm[9].y - lm[0].y) * canvasEl.height
+  ) || 1;
+  return Math.hypot(tx - ix, ty - iy) / handSize;
+}
 
 // Customizable colors (changed live via the color pickers)
 let SHIELD_COLOR = '#FFD700';
@@ -402,8 +420,11 @@ hands.onResults((results) => { latestHandResults = results; });
 let audioCtx = null;
 function getAudioCtx() {
   if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
   return audioCtx;
 }
+// Unlock sound on the first click or tap anywhere on the page
+document.addEventListener('pointerdown', () => getAudioCtx(), { once: true });
 function playBeep(freq, duration, type = 'sine', volume = 0.15) {
   try {
     const ctx = getAudioCtx();
@@ -522,8 +543,8 @@ function drawAll() {
     const pad = 12;
     minX -= pad; minY -= pad; maxX += pad; maxY += pad;
 
-    const expression = getExpression(landmarks);
-    const nameInput = idx === 0 ? face1NameInput : face2NameInput;
+    const expression = getExpression(landmarks, idx);
+    const nameInput = idx === 0 ? face1NameInput : idx === 1 ? face2NameInput : null;
     const displayName = (nameInput && nameInput.value.trim()) || `Face${idx + 1}`;
 
     canvasCtx.save();
@@ -607,48 +628,34 @@ function drawAll() {
   let gestureMsg = "";
   const now = Date.now();
 
-  // ---- Steering-wheel zoom: rotate your hand like turning a wheel ----
-  // Uses the first detected hand as the "steering hand". Rotating clockwise
-  // (like turning a wheel right) zooms in; counter-clockwise zooms out.
-  // NOTE: this is skipped while that hand is doing a thumbs-up or open-palm
-  // gesture, since the natural hand tilt during those gestures was previously
-  // being misread as a steering rotation and triggering an unwanted zoom.
-  const steeringHandGesture = totalHands >= 1 ? classifyHand(handLandmarksArr[0]) : null;
-  const steeringHandBusy = steeringHandGesture === 'thumbsUp' || steeringHandGesture === 'openPalm';
+  // ---- Pinch zoom: thumb + index together = zoom in, spread apart = zoom out ----
+  // Uses the first detected hand. Skipped while that hand is doing a thumbs-up
+  // or open-palm gesture, so those gestures don't also zoom.
+  const pinchHandGesture = totalHands >= 1 ? classifyHand(handLandmarksArr[0]) : null;
+  const pinchHandBusy = pinchHandGesture === 'thumbsUp' || pinchHandGesture === 'openPalm';
 
-  if (totalHands >= 1 && !steeringHandBusy) {
-    const wrist = handLandmarksArr[0][0];
-    const middleMcp = handLandmarksArr[0][9];
-    const currentAngle = Math.atan2(
-      (middleMcp.y - wrist.y) * canvasEl.height,
-      (middleMcp.x - wrist.x) * canvasEl.width
-    );
+  if (totalHands >= 1 && !pinchHandBusy) {
+    const ratio = getPinchRatio(handLandmarksArr[0]);
 
-    if (previousHandAngle !== null) {
-      let delta = currentAngle - previousHandAngle;
-      // normalize to [-PI, PI] so the wraparound at ±180° doesn't cause a jump
-      if (delta > Math.PI) delta -= Math.PI * 2;
-      if (delta < -Math.PI) delta += Math.PI * 2;
-      if (INVERT_ROTATION_DIRECTION) delta = -delta;
-
-      const ROTATION_ZOOM_SENSITIVITY = 3.2;
-      const ROTATION_DEADZONE = 0.025; // ignores tiny natural hand jitter
-
-      if (Math.abs(delta) > ROTATION_DEADZONE) {
-        if (delta > 0) {
-          zoomIn(delta * ROTATION_ZOOM_SENSITIVITY);
-          gestureMsg = "🟡 Rotating right — zooming in";
-        } else {
-          zoomOut(-delta * ROTATION_ZOOM_SENSITIVITY);
-          gestureMsg = "🟡 Rotating left — zooming out";
-        }
+    if (ratio < PINCH_CLOSED_RATIO) {
+      // Fingers pinched together
+      if (INVERT_PINCH_ZOOM) {
+        zoomOut(PINCH_ZOOM_SPEED);
+        gestureMsg = "🤏 Pinching — zooming out";
+      } else {
+        zoomIn(PINCH_ZOOM_SPEED);
+        gestureMsg = "🤏 Pinching — zooming in";
+      }
+    } else if (ratio > PINCH_OPEN_RATIO) {
+      // Fingers spread apart
+      if (INVERT_PINCH_ZOOM) {
+        zoomIn(PINCH_ZOOM_SPEED);
+        gestureMsg = "🤏 Spreading — zooming in";
+      } else {
+        zoomOut(PINCH_ZOOM_SPEED);
+        gestureMsg = "🤏 Spreading — zooming out";
       }
     }
-    previousHandAngle = currentAngle;
-  } else {
-    // Reset whenever there's no hand, or the hand is busy with another gesture,
-    // so we don't get a big stale-angle jump when steering resumes afterward.
-    previousHandAngle = null;
   }
 
   if (thumbsUpDetected && !prevThumbsUp && !countdownActive && (now - lastScreenshotTime > SCREENSHOT_COOLDOWN_MS)) {
@@ -667,6 +674,8 @@ function drawAll() {
   } else if (openPalmDetected) {
     gestureMsg = "🖐 Open palm — zoom reset";
   }
+
+  if (isRecording) drawScreenView(recordCtx, recordCanvas.width, recordCanvas.height);
 
   const hasFace = faceLandmarksArr.length > 0;
   const hasHands = totalHands > 0;
@@ -701,14 +710,24 @@ function startCountdownScreenshot() {
 }
 
 // ---- Camera bootstrap ---------------------------------------------------
+let modelsBusy = false;
 const camera = new Camera(videoEl, {
   onFrame: async () => {
-    await faceMesh.send({ image: videoEl });
-    await hands.send({ image: videoEl });
-    drawAll();
+    // Skip this frame if the models are still busy, so frames don't pile up and make the video lag
+    if (modelsBusy) return;
+    modelsBusy = true;
+    try {
+      await Promise.all([
+        faceMesh.send({ image: videoEl }),
+        hands.send({ image: videoEl })
+      ]);
+      drawAll();
+    } finally {
+      modelsBusy = false;
+    }
   },
-  width: 800,
-  height: 600
+  width: 640,
+  height: 480
 });
 
 camera.start().catch((err) => {
@@ -754,16 +773,21 @@ function zoomReset() {
 let lastScreenshotTime = 0;
 const SCREENSHOT_COOLDOWN_MS = 2500; // avoid spamming saves while thumbs-up is held
 
+// Draws exactly what is on screen (zoomed and flipped) into the given canvas
+function drawScreenView(ctx, w, h) {
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.scale(-zoomLevel, zoomLevel);
+  ctx.translate(-w / 2, -h / 2);
+  ctx.drawImage(canvasEl, 0, 0, w, h);
+  ctx.restore();
+}
+
 function takeScreenshot() {
-  // The visible canvas is mirrored purely via CSS (scaleX(-1) on its wrapper),
-  // so we redraw it flipped onto a temp canvas to save exactly what's on screen.
   const tempCanvas = document.createElement('canvas');
   tempCanvas.width = canvasEl.width;
   tempCanvas.height = canvasEl.height;
-  const tempCtx = tempCanvas.getContext('2d');
-  tempCtx.translate(tempCanvas.width, 0);
-  tempCtx.scale(-1, 1);
-  tempCtx.drawImage(canvasEl, 0, 0);
+  drawScreenView(tempCanvas.getContext('2d'), tempCanvas.width, tempCanvas.height);
 
   const link = document.createElement('a');
   link.href = tempCanvas.toDataURL('image/png');
@@ -771,10 +795,55 @@ function takeScreenshot() {
   link.click();
 }
 
+// ---- Video recording (🎥 button): click once to start, click again to stop and download ----
+const recordBtn = document.getElementById('recordBtn');
+const recordCanvas = document.createElement('canvas');
+recordCanvas.width = canvasEl.width;
+recordCanvas.height = canvasEl.height;
+const recordCtx = recordCanvas.getContext('2d');
+let mediaRecorder = null;
+let recordedChunks = [];
+let isRecording = false;
+
+function toggleRecording() {
+  if (isRecording) {
+    mediaRecorder.stop();
+    return;
+  }
+  if (!window.MediaRecorder) {
+    statusMsg.textContent = 'Recording is not supported in this browser';
+    return;
+  }
+  recordedChunks = [];
+  const stream = recordCanvas.captureStream(30);
+  const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+  mediaRecorder = new MediaRecorder(stream, { mimeType });
+  mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) recordedChunks.push(e.data); };
+  mediaRecorder.onstop = () => {
+    const blob = new Blob(recordedChunks, { type: 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `recording_${Date.now()}.webm`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    isRecording = false;
+    recordBtn.textContent = '🎥';
+    recordBtn.title = 'Start recording';
+    recordBtn.style.background = '';
+  };
+  mediaRecorder.start(1000);
+  isRecording = true;
+  recordBtn.textContent = '⏹';
+  recordBtn.title = 'Stop recording';
+  recordBtn.style.background = 'rgba(255, 51, 51, 0.5)';
+}
+recordBtn.addEventListener('click', toggleRecording);
+
 document.getElementById('screenshotBtn').addEventListener('click', takeScreenshot);
 
-zoomInBtn.addEventListener('click', zoomIn);
-zoomOutBtn.addEventListener('click', zoomOut);
+zoomInBtn.addEventListener('click', () => zoomIn());
+zoomOutBtn.addEventListener('click', () => zoomOut());
 zoomResetBtn.addEventListener('click', zoomReset);
 
 // Mouse-wheel zoom: scroll up to zoom in, scroll down to zoom out
@@ -783,6 +852,12 @@ document.getElementById('container').addEventListener('wheel', (e) => {
   if (e.deltaY < 0) zoomIn();
   else zoomOut();
 }, { passive: false });
+
+// ---- Offline + installable support (service worker) ----
+// Only works on https or localhost, so it is skipped when the file is opened directly
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('sw.js').catch((err) => console.warn('Service worker failed:', err));
+}
 </script>
 </body>
 </html>
