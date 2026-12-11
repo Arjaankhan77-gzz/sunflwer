@@ -205,7 +205,7 @@
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466862/drawing_utils.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466124/camera_utils.js"></script>
+<!-- Camera capture uses the browser's native getUserMedia API. -->
 
 <script>
 /* =========================================================
@@ -364,6 +364,12 @@ function getExpression(landmarks, faceIdx) {
 
   const emojiMap = { Happy: '😊', Sad: '😢', Angry: '😠', Surprised: '😮', Neutral: '😐' };
   return { label, emoji: emojiMap[label], color: MOOD_COLORS[label] };
+}
+
+// Show a useful message if a required tracking library did not load from the CDN.
+if (typeof FaceMesh === "undefined" || typeof Hands === "undefined") {
+  statusMsg.textContent = "Tracking libraries did not load — check your internet connection and reload.";
+  throw new Error("MediaPipe FaceMesh or Hands failed to load.");
 }
 
 // ---- MediaPipe model setup ------------------------------------------------
@@ -720,31 +726,76 @@ function startCountdownScreenshot() {
 // ---- Camera bootstrap ---------------------------------------------------
 let modelsBusy = false;
 let frameCounter = 0;
-const camera = new Camera(videoEl, {
-  onFrame: async () => {
-    // Skip this frame if the models are still busy, so frames don't pile up and make the video lag
-    if (modelsBusy) return;
-    modelsBusy = true;
-    frameCounter++;
-    try {
-      await hands.send({ image: videoEl });
-      // Faces are checked less often than hands to save work
-      if (frameCounter % FACE_EVERY_N_FRAMES === 0) {
-        await faceMesh.send({ image: videoEl });
-      }
-      drawAll();
-    } finally {
-      modelsBusy = false;
-    }
-  },
-  width: CAMERA_WIDTH,
-  height: CAMERA_HEIGHT
-});
+let cameraStream = null;
+let animationFrameId = null;
 
-camera.start().catch((err) => {
-  statusMsg.textContent = "Camera access denied — please allow permissions and reload the page.";
-  console.error(err);
-});
+async function startCamera() {
+  try {
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Camera access needs a secure HTTPS page. Open this app using its GitHub Pages link.");
+    }
+
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: "user" },
+        width: { ideal: CAMERA_WIDTH },
+        height: { ideal: CAMERA_HEIGHT }
+      }
+    });
+
+    videoEl.srcObject = cameraStream;
+    await videoEl.play();
+    statusMsg.textContent = "Camera ready — looking for faces and hands…";
+
+    const processCameraFrame = async () => {
+      if (!cameraStream || !cameraStream.active) return;
+
+      if (!modelsBusy && videoEl.readyState >= 2) {
+        modelsBusy = true;
+        frameCounter++;
+        try {
+          await hands.send({ image: videoEl });
+          if (frameCounter % FACE_EVERY_N_FRAMES === 0) {
+            await faceMesh.send({ image: videoEl });
+          }
+          drawAll();
+        } catch (err) {
+          console.error("Tracking frame failed:", err);
+          statusMsg.textContent = "Tracker error — check your internet connection and reload.";
+        } finally {
+          modelsBusy = false;
+        }
+      }
+
+      animationFrameId = requestAnimationFrame(processCameraFrame);
+    };
+
+    animationFrameId = requestAnimationFrame(processCameraFrame);
+  } catch (err) {
+    console.error("Camera startup failed:", err);
+    const errorName = err && err.name ? err.name : "";
+
+    if (errorName === "NotAllowedError" || errorName === "PermissionDeniedError") {
+      statusMsg.textContent = "Camera permission blocked — allow Camera for this site, then reload.";
+    } else if (errorName === "NotFoundError" || errorName === "DevicesNotFoundError") {
+      statusMsg.textContent = "No camera was found on this device.";
+    } else if (errorName === "NotReadableError" || errorName === "TrackStartError") {
+      statusMsg.textContent = "Camera is busy — close other apps or tabs using it, then reload.";
+    } else {
+      statusMsg.textContent = (err && err.message) ? err.message : "Camera could not start. Check browser camera permissions and reload.";
+    }
+  }
+}
+
+function stopCamera() {
+  if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+  if (cameraStream) cameraStream.getTracks().forEach((track) => track.stop());
+  cameraStream = null;
+}
+
+window.addEventListener("pagehide", stopCamera);
+startCamera();
 
 // ---- Zoom controls --------------------------------------------------------
 const canvasWrap = document.getElementById('canvasWrap');
