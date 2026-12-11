@@ -119,6 +119,20 @@
     user-select: none;
   }
 
+  #cameraSwitchBtn {
+    width: auto !important;
+    min-width: 68px;
+    padding: 0 9px;
+    border-radius: 16px !important;
+    font-size: 11px !important;
+    white-space: nowrap;
+  }
+
+  #cameraSwitchBtn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+
   /* People counter panel (right side, outside the mirrored canvas) */
   #peopleCounter {
     position: absolute;
@@ -186,6 +200,7 @@
     <button id="zoomResetBtn" title="Reset zoom">⟳</button>
     <button id="screenshotBtn" title="Take screenshot">📸</button>
     <button id="recordBtn" title="Start recording">🎥</button>
+    <button id="cameraSwitchBtn" title="Switch to rear camera" aria-label="Switch to rear camera">📷 Back</button>
   </div>
 
   <div id="canvasWrap">
@@ -286,6 +301,15 @@ function isThumbsUp(landmarks) {
     fingerTips.every((tipIdx) => thumbTip.y < landmarks[tipIdx].y - 0.06);
 
   return fingersClearlyFolded && thumbClearlyExtended;
+}
+
+// Finger-snap pose: thumb touches the bent middle fingertip.
+// The app confirms the brief contact-and-release motion before switching cameras.
+function isFingerSnapPose(landmarks) {
+  const palmLength = dist(landmarks[0], landmarks[9]) || 0.0001;
+  const thumbMiddleGap = dist(landmarks[4], landmarks[12]);
+  const middleFingerFolded = dist(landmarks[12], landmarks[9]) < palmLength * 0.72;
+  return thumbMiddleGap < palmLength * 0.34 && middleFingerFolded;
 }
 
 // Classifies a single hand's overall gesture, checking the most specific first
@@ -418,6 +442,10 @@ let latestHandResults = null;
 let thumbsUpHoldStartedAt = null;
 let thumbsUpTriggered = false;
 let prevOpenPalm = false;
+let snapContactStartedAt = null;
+let lastSnapCameraSwitchAt = 0;
+let currentCameraMode = "user"; // "user" = front camera, "environment" = rear camera
+let cameraSwitching = false;
 let countdownActive = false;
 let countdownValue = 0;
 let countdownIntervalId = null;
@@ -484,6 +512,19 @@ function playTingSound() {
 }
 function playClickSound() {
   playBeep(500, 60, 'square', 0.08);
+}
+function playSnapSound() {
+  playBeep(1050, 35, 'square', 0.12);
+  setTimeout(() => playBeep(620, 45, 'triangle', 0.09), 45);
+}
+function playCameraSwitchSound(mode) {
+  if (mode === "environment") {
+    playBeep(560, 85, 'sine', 0.1);
+    setTimeout(() => playBeep(880, 110, 'sine', 0.1), 95);
+  } else {
+    playBeep(880, 85, 'sine', 0.1);
+    setTimeout(() => playBeep(560, 110, 'sine', 0.1), 95);
+  }
 }
 
 // ---- Doctor Strange style glowing shield, drawn in the palm --------------
@@ -661,6 +702,23 @@ function drawAll() {
   let gestureMsg = "";
   const now = Date.now();
 
+  // Detect a brief thumb-to-middle-finger contact followed by release.
+  // A long hold is ignored so an ordinary pinch does not switch cameras.
+  const snapPoseDetected = handLandmarksArr.some(isFingerSnapPose);
+  if (snapPoseDetected) {
+    if (snapContactStartedAt === null) snapContactStartedAt = now;
+  } else if (snapContactStartedAt !== null) {
+    const contactDuration = now - snapContactStartedAt;
+    if (contactDuration >= 70 && contactDuration <= 850 &&
+        now - lastSnapCameraSwitchAt > 1400 && !cameraSwitching && !countdownActive) {
+      lastSnapCameraSwitchAt = now;
+      playSnapSound();
+      switchCamera("gesture");
+      gestureMsg = "🤏 Finger snap — switching camera…";
+    }
+    snapContactStartedAt = null;
+  }
+
   // ---- Pinch zoom: thumb + index together = zoom in, spread apart = zoom out ----
   // Uses the first detected hand. Skipped while that hand is doing a thumbs-up
   // or open-palm gesture, so those gestures don't also zoom.
@@ -726,7 +784,9 @@ function drawAll() {
 
   const hasFace = faceLandmarksArr.length > 0;
   const hasHands = totalHands > 0;
-  if (!hasFace && !hasHands) {
+  if (cameraSwitching) {
+    statusMsg.textContent = "Switching camera…";
+  } else if (!hasFace && !hasHands) {
     statusMsg.textContent = "No face or hands detected — move closer to the camera";
   } else {
     statusMsg.textContent = gestureMsg;
@@ -756,11 +816,89 @@ function startCountdownScreenshot() {
   }, 1000);
 }
 
-// ---- Camera bootstrap ---------------------------------------------------
+// ---- Camera bootstrap and front/rear switching ---------------------------
 let modelsBusy = false;
 let frameCounter = 0;
 let cameraStream = null;
 let animationFrameId = null;
+const cameraSwitchBtn = document.getElementById("cameraSwitchBtn");
+
+function updateCameraSwitchButton() {
+  const nextLabel = currentCameraMode === "user" ? "📷 Back" : "🤳 Front";
+  cameraSwitchBtn.textContent = nextLabel;
+  cameraSwitchBtn.title = currentCameraMode === "user" ? "Switch to rear camera" : "Switch to front camera";
+  cameraSwitchBtn.setAttribute("aria-label", cameraSwitchBtn.title);
+}
+
+function startFrameProcessingLoop() {
+  if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+
+  const processCameraFrame = async () => {
+    if (!cameraStream || !cameraStream.active) {
+      animationFrameId = null;
+      return;
+    }
+
+    if (!modelsBusy && videoEl.readyState >= 2) {
+      modelsBusy = true;
+      frameCounter++;
+      try {
+        await hands.send({ image: videoEl });
+        if (frameCounter % FACE_EVERY_N_FRAMES === 0) {
+          await faceMesh.send({ image: videoEl });
+        }
+        drawAll();
+      } catch (err) {
+        console.error("Tracking frame failed:", err);
+        statusMsg.textContent = "Tracker error — check your internet connection and reload.";
+      } finally {
+        modelsBusy = false;
+      }
+    }
+
+    animationFrameId = requestAnimationFrame(processCameraFrame);
+  };
+
+  animationFrameId = requestAnimationFrame(processCameraFrame);
+}
+
+async function requestCameraStream(mode, previousDeviceId = null) {
+  const videoBase = {
+    width: { ideal: CAMERA_WIDTH },
+    height: { ideal: CAMERA_HEIGHT }
+  };
+
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { ...videoBase, facingMode: { exact: mode } }
+    });
+  } catch (facingModeError) {
+    const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+    const alternatives = devices.filter((device) =>
+      device.kind === "videoinput" &&
+      device.deviceId &&
+      (!previousDeviceId || device.deviceId !== previousDeviceId)
+    );
+
+    if (alternatives.length > 0) {
+      return navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { ...videoBase, deviceId: { exact: alternatives[0].deviceId } }
+      });
+    }
+
+    // Initial camera startup can use the device's default camera if facingMode is unsupported.
+    if (!previousDeviceId && mode === "user") {
+      return navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { ...videoBase, facingMode: { ideal: "user" } }
+      });
+    }
+
+    throw facingModeError;
+  }
+}
 
 async function startCamera() {
   try {
@@ -768,43 +906,13 @@ async function startCamera() {
       throw new Error("Camera access needs a secure HTTPS page. Open this app using its GitHub Pages link.");
     }
 
-    cameraStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: { ideal: "user" },
-        width: { ideal: CAMERA_WIDTH },
-        height: { ideal: CAMERA_HEIGHT }
-      }
-    });
-
+    cameraStream = await requestCameraStream("user");
+    currentCameraMode = "user";
     videoEl.srcObject = cameraStream;
     await videoEl.play();
-    statusMsg.textContent = "Camera ready — looking for faces and hands…";
-
-    const processCameraFrame = async () => {
-      if (!cameraStream || !cameraStream.active) return;
-
-      if (!modelsBusy && videoEl.readyState >= 2) {
-        modelsBusy = true;
-        frameCounter++;
-        try {
-          await hands.send({ image: videoEl });
-          if (frameCounter % FACE_EVERY_N_FRAMES === 0) {
-            await faceMesh.send({ image: videoEl });
-          }
-          drawAll();
-        } catch (err) {
-          console.error("Tracking frame failed:", err);
-          statusMsg.textContent = "Tracker error — check your internet connection and reload.";
-        } finally {
-          modelsBusy = false;
-        }
-      }
-
-      animationFrameId = requestAnimationFrame(processCameraFrame);
-    };
-
-    animationFrameId = requestAnimationFrame(processCameraFrame);
+    updateCameraSwitchButton();
+    statusMsg.textContent = "Front camera ready — looking for faces and hands…";
+    startFrameProcessingLoop();
   } catch (err) {
     console.error("Camera startup failed:", err);
     const errorName = err && err.name ? err.name : "";
@@ -821,6 +929,80 @@ async function startCamera() {
   }
 }
 
+async function switchCamera(source = "manual") {
+  if (cameraSwitching || !cameraStream) return;
+
+  const previousMode = currentCameraMode;
+  const nextMode = previousMode === "user" ? "environment" : "user";
+  const previousTrack = cameraStream.getVideoTracks()[0];
+  const previousDeviceId = previousTrack ? previousTrack.getSettings().deviceId : null;
+
+  cameraSwitching = true;
+  cameraSwitchBtn.disabled = true;
+  statusMsg.textContent = nextMode === "environment" ? "Switching to rear camera…" : "Switching to front camera…";
+
+  if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
+  animationFrameId = null;
+  cameraStream.getTracks().forEach((track) => track.stop());
+  cameraStream = null;
+  videoEl.srcObject = null;
+
+  try {
+    cameraStream = await requestCameraStream(nextMode, previousDeviceId);
+    videoEl.srcObject = cameraStream;
+    await videoEl.play();
+
+    currentCameraMode = nextMode;
+    updateCameraSwitchButton();
+    applyZoom();
+    playCameraSwitchSound(currentCameraMode);
+    statusMsg.textContent = currentCameraMode === "environment" ? "Rear camera active" : "Front camera active";
+    startFrameProcessingLoop();
+  } catch (err) {
+    console.error("Could not switch camera:", err);
+
+    // Restore the camera that was working before the switch was attempted.
+    try {
+      if (previousDeviceId) {
+        cameraStream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            deviceId: { exact: previousDeviceId },
+            width: { ideal: CAMERA_WIDTH },
+            height: { ideal: CAMERA_HEIGHT }
+          }
+        });
+      } else {
+        cameraStream = await requestCameraStream(previousMode);
+      }
+      videoEl.srcObject = cameraStream;
+      await videoEl.play();
+      currentCameraMode = previousMode;
+      startFrameProcessingLoop();
+    } catch (restoreError) {
+      console.error("Could not restore previous camera:", restoreError);
+      statusMsg.textContent = "Camera switch failed. Please reload the app.";
+    }
+
+    updateCameraSwitchButton();
+    if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
+      statusMsg.textContent = "Camera permission blocked. Allow camera access and try again.";
+    } else {
+      statusMsg.textContent = nextMode === "environment"
+        ? "Rear camera not found on this device. Front camera restored."
+        : "Front camera could not start. Previous camera restored.";
+    }
+  } finally {
+    cameraSwitching = false;
+    cameraSwitchBtn.disabled = false;
+  }
+}
+
+cameraSwitchBtn.addEventListener("click", () => {
+  getAudioCtx();
+  switchCamera("manual");
+});
+
 function stopCamera() {
   if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
   if (cameraStream) cameraStream.getTracks().forEach((track) => track.stop());
@@ -828,6 +1010,7 @@ function stopCamera() {
 }
 
 window.addEventListener("pagehide", stopCamera);
+updateCameraSwitchButton();
 startCamera();
 
 // ---- Zoom controls --------------------------------------------------------
