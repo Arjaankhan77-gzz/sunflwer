@@ -1,7 +1,7 @@
 // Service worker: lets the app open without internet (after the first visit)
 // and lets browsers offer "Install app". When you change the app files, bump
 // CACHE_NAME (for example v2 -> v3) so visitors get the new version.
-const CACHE_NAME = 'shield-tracker-v5';
+const CACHE_NAME = 'shield-tracker-v6';
 const APP_FILES = [
   './holistic_tracker.html',
   './manifest.json',
