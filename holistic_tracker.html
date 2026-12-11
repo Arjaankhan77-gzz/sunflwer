@@ -213,9 +213,18 @@
    (JS/HTML/Canvas equivalent of the Python MediaPipe Holistic script)
    ========================================================= */
 
+// ---- Speed settings: lower = faster, but a bit less accurate ----
+const CAMERA_WIDTH = 480;         // try 640 for sharper video (slower)
+const CAMERA_HEIGHT = 360;        // try 480 for sharper video (slower)
+const MAX_FACES = 2;              // people to track at once (1-4); more people = slower
+const MAX_HANDS = 2;              // hands to track at once (1-2)
+const FACE_EVERY_N_FRAMES = 2;    // check faces every 2nd frame (1 = every frame, slowest)
+
 const videoEl = document.getElementById('inputVideo');
 const canvasEl = document.getElementById('outputCanvas');
 const canvasCtx = canvasEl.getContext('2d');
+canvasEl.width = CAMERA_WIDTH;
+canvasEl.height = CAMERA_HEIGHT;
 const statusMsg = document.getElementById('statusMsg');
 const peopleCounterEl = document.getElementById('peopleCounter');
 const face1NameInput = document.getElementById('face1NameInput');
@@ -360,8 +369,6 @@ function getExpression(landmarks, faceIdx) {
 // ---- MediaPipe model setup ------------------------------------------------
 // FaceMesh handles MULTIPLE faces (multiple people); Hands handles MULTIPLE
 // hands. Both run on every frame and we combine their latest results to draw.
-// How many people to track at once (more people = more work for the phone/computer)
-const MAX_FACES = 4;
 const faceMesh = new FaceMesh({
   locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/${file}`
 });
@@ -376,7 +383,7 @@ const hands = new Hands({
   locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
 });
 hands.setOptions({
-  maxNumHands: 2,
+  maxNumHands: MAX_HANDS,
   modelComplexity: 0,   // "lite" model - faster, good enough for gestures
   minDetectionConfidence: 0.5,
   minTrackingConfidence: 0.5
@@ -519,8 +526,9 @@ function drawEnergyBeam(ctx, p1, p2) {
 
 // ---- Main draw + logic pass (runs once per camera frame) -----------------
 function drawAll() {
-  const bgImage = (latestFaceResults && latestFaceResults.image) ||
-                  (latestHandResults && latestHandResults.image);
+  // Use the newest frame (hands run every frame, faces only sometimes)
+  const bgImage = (latestHandResults && latestHandResults.image) ||
+                  (latestFaceResults && latestFaceResults.image);
   if (!bgImage) return;
 
   canvasCtx.save();
@@ -711,23 +719,26 @@ function startCountdownScreenshot() {
 
 // ---- Camera bootstrap ---------------------------------------------------
 let modelsBusy = false;
+let frameCounter = 0;
 const camera = new Camera(videoEl, {
   onFrame: async () => {
     // Skip this frame if the models are still busy, so frames don't pile up and make the video lag
     if (modelsBusy) return;
     modelsBusy = true;
+    frameCounter++;
     try {
-      await Promise.all([
-        faceMesh.send({ image: videoEl }),
-        hands.send({ image: videoEl })
-      ]);
+      await hands.send({ image: videoEl });
+      // Faces are checked less often than hands to save work
+      if (frameCounter % FACE_EVERY_N_FRAMES === 0) {
+        await faceMesh.send({ image: videoEl });
+      }
       drawAll();
     } finally {
       modelsBusy = false;
     }
   },
-  width: 640,
-  height: 480
+  width: CAMERA_WIDTH,
+  height: CAMERA_HEIGHT
 });
 
 camera.start().catch((err) => {
