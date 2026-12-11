@@ -1,7 +1,7 @@
 // Service worker: lets the app open without internet (after the first visit)
 // and lets browsers offer "Install app". When you change the app files, bump
 // CACHE_NAME (for example v2 -> v3) so visitors get the new version.
-const CACHE_NAME = 'shield-tracker-v3';
+const CACHE_NAME = 'shield-tracker-v4';
 const APP_FILES = [
   './holistic_tracker.html',
   './manifest.json',
@@ -20,7 +20,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('shield-tracker-') && k !== CACHE_NAME).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
